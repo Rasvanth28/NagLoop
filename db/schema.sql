@@ -1,0 +1,28 @@
+CREATE DATABASE IF NOT EXISTS nagloop;
+USE nagloop;
+
+CREATE TABLE IF NOT EXISTS permanent_rules (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    rule_text TEXT NOT NULL,
+    embedding JSON NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS temp_rules (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    rule_text TEXT NOT NULL,
+    embedding JSON NOT NULL,
+    ttl TIMESTAMP NOT NULL,
+    folded_into_weights BOOLEAN DEFAULT FALSE,
+    adapter_version VARCHAR(50) DEFAULT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS training_log (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    thought TEXT NOT NULL,
+    objection TEXT NOT NULL,
+    proof TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
