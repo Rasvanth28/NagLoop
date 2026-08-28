@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+ollama
+mysql-connector-python
+numpy
+python-dotenv
+mlx-lm
+semgrep
+bandit
+hypothesis
+huggingface-hub
