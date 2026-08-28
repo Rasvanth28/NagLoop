@@ -51,12 +51,18 @@ You can now visit `http://127.0.0.1:8000/docs` to test the API endpoints interac
 
 ---
 
-## What's Left to Build? (Next Steps for the Team)
+## 6. Tier 2 Learning Loop (Phase 4)
 
-The core loop works, but we still need to build the **Phase 4: Tier 2 Learning Loop**. 
-Currently, the system successfully writes the arguments to the `training_log` table in MySQL.
+The core loop automatically writes arguments to the `training_log` table. Once you have accumulated enough data (where the Critic correctly found flaws), you can run the background MLX trainer to bake these corrections into the weights.
 
-**The next features to implement are:**
-1. **The MLX Trainer (`learning/tier2_trainer.py`):** A background script that triggers every 15-20 logs, pulls the data from MySQL, and uses Apple's `mlx-lm` to train a LoRA adapter on the HF `Qwen2.5-3B-Instruct` model.
-2. **Model Hot-Swapping:** Logic to convert the trained MLX adapter to GGUF format and load it back into Ollama as a new version tag (e.g., `qwen2.5:critic-v2`).
-3. **Frontend (Optional):** A simple UI to chat with the system instead of using the FastAPI Swagger docs.
+To trigger the LoRA fine-tuning:
+```bash
+python3 learning/tier2_trainer.py
+```
+
+**What this script does:**
+1. Pulls unresolved logs from MySQL.
+2. Fine-tunes an MLX LoRA adapter on `Qwen2.5-3B-Instruct` using Apple Metal.
+3. Fuses the adapter into the base weights.
+4. Auto-generates an Ollama `Modelfile` and hot-swaps the model with a new version tag (e.g., `qwen2.5:critic-v20260829`).
+5. Marks the corresponding `temp_rules` as folded in the database.
