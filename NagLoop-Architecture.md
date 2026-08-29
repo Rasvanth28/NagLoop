@@ -4,6 +4,16 @@
 **Members:** Kalparun Sarkar (Lead), Susrut Kashyap, Rasvanth K C, Anubrata Das
 **Stack target:** Local-only, Apple M3 Air, Ollama-served models
 
+> **Implementation note (Aug 2026):** several sections below have been
+> tightened since this doc was written. `changelog.md` tracks every change;
+> `decisions.md` records the design decisions. Highlights: Ollama now runs on a
+> dedicated isolated instance (port 11435, project-local store) so NagLoop
+> never contaminates the shared `~/.ollama`; claim verification only ever runs
+> on extracted, parseable code; the sandbox now enforces CPU/memory caps and
+> scoped reads; the Tier 2 loop is batch-traceable; and there is an eval
+> harness. Where a section conflicts with the implementation, this document
+> has been updated to match reality.
+
 ---
 
 ## 1. The Idea, in One Line
@@ -53,19 +63,20 @@ We also specifically avoid the trap where the same model both writes the code an
 ## 5. Rule Storage
 
 - **Database:** MySQL (not Postgres — no `pgvector` available to us)
-- **`permanent_rules` table:** versioned, human-approved only, never written to by the loop itself
-- **`temp_rules` table:** session/project-scoped, has a TTL column, written to automatically by Tier 1 of the learning loop
-- **Embeddings:** stored as JSON/BLOB columns; cosine similarity computed in Python (`numpy`) — this is plenty fast at our scale (hundreds of rules, not millions)
+- **`permanent_rules` table:** human-approved only, never written to by the loop itself. Now has a `version INT` column and a unique key on `rule_text`; re-promotion of an existing rule increments `version` instead of overwriting (`promote_rule_to_permanent` in `db/client.py`).
+- **`temp_rules` table:** session/project-scoped, has a TTL column, written to automatically by Tier 1 of the learning loop. Added `folded_batch_id` so folding is traceable to the exact training batch.
+- **Embeddings:** stored as JSON/BLOB columns; cosine similarity computed in Python (`numpy`) — this is plenty fast at our scale (hundreds of rules, not millions).
 
 ### What happens to `temp_rules` after they get folded into weights (Tier 2)
 
-Rows are **never hard-deleted**. Instead, `temp_rules` has two extra columns:
+Rows are **never hard-deleted**. Instead, `temp_rules` has extra columns:
 - `folded_into_weights` (boolean)
 - `adapter_version` (which Tier 2 retrain folded it in)
+- `folded_batch_id` (which `training_batches` batch folded it in)
 
-The rule injector's default query **excludes** folded rows — keeps prompts lean, and gives us a clean signal on whether the new adapter actually learned the correction. Folded rows stay around for debugging/rollback: if we ever revert a Tier 2 retrain, `folded_into_weights` flips back to `false` and the correction is immediately back in the live prompt path — no data loss.
+The rule injector's default query **excludes** folded rows — keeps prompts lean, and gives us a clean signal on whether the new adapter actually learned the correction. Folding is now **batch-correlated**: only temp rules whose text matches an objection in the trained batch get folded (`rule_text = CONCAT('Avoid this failure: ', objection)`), never unrelated unfolded rules.
 
-Bonus: this gives us a free eval metric — **critic objection rate on folded vs. unfolded corrections** — as evidence the LoRA loop is actually working.
+Bonus: this gives us a free eval metric — **critic objection rate on folded vs. unfolded corrections** — as evidence the LoRA loop is actually working (via `injected_rule_ids` on `training_log`).
 
 ---
 
@@ -79,10 +90,11 @@ We explicitly **rejected** doing a true per-Thought LoRA weight update. Reasons:
 - The *next* Thought in the same session immediately picks up the updated rule via the rule injector — this is the "learns every time" behavior, but implemented as an in-context correction, not an actual weight change
 
 ### Tier 2 — slow loop, async batch retrain
-- Triggers every N tuples (N = 10–20), not on every request
-- Runs as a background job so live serving isn't blocked
+- Triggers every N tuples (N = 10–20, configurable via `TIER_2_BATCH_SIZE`, default 15), not on every request
+- Runs as a background job so live serving isn't blocked — but must not run *while* the server is serving (Metal OOM guard); see `/maintenance` in the API and TEAM_SETUP
 - Promotes the accumulated Tier 1 corrections into actual SLM weight changes, so the learning generalizes beyond a single session
-- On completion, **hot-swaps the Ollama model tag** rather than overwriting in place — so rollback is instant if a retrain goes badly
+- **Traceable by construction:** every run gets a `batch_id` recorded as `pending` in a `training_batches` table (with `log_min_id`/`log_max_id`). Logs are fetched as a forward window past the last `done` batch's `log_max_id`, so each batch trains exactly once; a failed run retries the same window. On success the batch flips to `done`.
+- On completion, **hot-swaps the Ollama model tag** (`nagloop-critic:v<timestamp>`) rather than overwriting in place — so rollback is instant if a retrain goes badly
 
 ---
 
@@ -111,10 +123,11 @@ Every generation gets a versioned tag, kept around — this means instant rollba
 
 - **Rejected as a v1 dependency:** Docker / Docker Desktop. Real isolation value, but it adds setup overhead and demo-day risk ("wait, is Docker running?") that's disproportionate to what a hackathon-scope Thinker actually needs.
 - **Chosen instead:**
-  - `subprocess` execution with `resource.setrlimit()` for CPU/memory caps
-  - A macOS `sandbox-exec` ("seatbelt") profile that denies filesystem writes outside a temp dir and denies network access entirely
-- **Static/security-flavored checkable claims** (the ones that don't need actual code execution) go through `semgrep` / `bandit` — no sandbox needed there
-- **Logic claims that need real execution** go through the subprocess + seatbelt sandbox, or `hypothesis` for property-based verification
+  - `subprocess` execution with **real CPU/memory caps** — `resource.setrlimit(RLIMIT_CPU, RLIMIT_AS, RLIMIT_NOFILE, RLIMIT_CORE)` applied inside the child via `preexec_fn` before exec
+  - A macOS `sandbox-exec` ("seatbelt") profile with **scoped reads** (temp dir + Python runtime + system libs only — no blanket file reads), a temp-dir-only write scope, and network access denied entirely
+  - Timeout and memory caps are env-configurable (`SANDBOX_TIMEOUT`, `SANDBOX_MEM_LIMIT_MB`)
+- **Static/security-flavored checkable claims** go through `bandit` (`--fail-under 10`) — code-driven routing via `core/claim_classifier.py`: a proof is "checkable" **only** if it contains parseable code, which is extracted and verified; prose is never fed to static analysis. `semgrep` is used by the eval harness for security verdicts.
+- **Logic claims that need real execution** go through the subprocess + seatbelt sandbox, or `hypothesis` for property-based verification. The `execution` branch is reachable whenever a proof contains runnable top-level code.
 
 **Future upgrade path** (if the project outgrows hackathon scope): **OrbStack** — Mac-native, Docker-API-compatible, and lighter than Docker Desktop on Apple Silicon. Not needed for v1.
 
@@ -130,9 +143,11 @@ Every generation gets a versioned tag, kept around — this means instant rollba
 
 ## 10. Serving Layer
 
-- **FastAPI + Uvicorn** for the request API
-- **Ollama** (`localhost:11434`) serves all inference — proposer, critic, and Thinker-adjudicator calls all go through it
-- **Config** (Ollama host, MySQL creds, round-cap N, batch-trigger N) lives in `.env` via `python-dotenv` — nothing hardcoded, so tier-2 batch size and round caps are tunable without redeploying
+- **FastAPI + Uvicorn** for the request API (`/prompt`, `/rules`, `/logs`, `/health`, `/maintenance`)
+- **Ollama** serves all inference — proposer, critic, and Thinker-adjudicator calls all go through it — on a **dedicated isolated instance** (`http://127.0.0.1:11435`, project-local model store in `.ollama/`) so NagLoop never reads/writes the shared `~/.ollama` used by other projects
+- **Model tags + inference config** (`PROPOSER_MODEL`, `CRITIC_MODEL`, `THINKER_MODEL`, `EMBEDDER_MODEL`, `OLLAMA_KEEP_ALIVE`, `OLLAMA_NUM_CTX`, round-cap N, batch-trigger N) all live in `.env` via `python-dotenv` — nothing hardcoded, so tier-2 batch size and round caps are tunable without redeploying
+- **`keep_alive`** defaults to `30s` so NagLoop's models never stay resident and evict other projects' loaded models
+- **`/health`** probes the *isolated* instance + MySQL; **`/maintenance`** implements the Tier 2 OOM guard (returns 503 on `/prompt` while maintenance is on)
 
 ---
 
