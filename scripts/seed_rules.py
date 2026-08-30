@@ -150,11 +150,30 @@ def collect_semgrep_bandit():
 
 # ------------------------------------------------------------- assembling ---
 
+# Custom rules (fix 4): closed known coverage gaps in the Bandit-derived seed
+# (Bandit has no path-traversal check; pickle/shell/secrets/SQLi rules here are
+# deliberately explicit for the Critic).
+CUSTOM_RULES = [
+    {"id": "C001", "name": "path-traversal", "cwe": "CWE-22",
+     "description": "reading/writing a file at a user-supplied path without verifying the resolved path stays under the intended base directory"},
+    {"id": "C002", "name": "unsafe-deserialization", "cwe": "CWE-502",
+     "description": "deserializing untrusted or file-derived data with pickle.load/loads or yaml.load"},
+    {"id": "C003", "name": "shell-injection", "cwe": "CWE-78",
+     "description": "subprocess/os.system/eval/exec with shell=True or non-constant user input"},
+    {"id": "C004", "name": "hardcoded-secret", "cwe": "CWE-798",
+     "description": "hardcoded password, API key, token, or secret stored in source code"},
+    {"id": "C005", "name": "sql-injection", "cwe": "CWE-89",
+     "description": "SQL built by string interpolation (f-strings, format, concatenation) of untrusted input instead of parameterized queries"},
+    {"id": "C006", "name": "weak-password-hash", "cwe": "CWE-916",
+     "description": "hashing passwords with MD5/SHA1 or without a salt (use bcrypt/argon2 with a per-user salt)"},
+]
+
+
 def build_rules(use_semgrep):
     bandit_rules = collect_bandit()
     bandit_cwes = {_norm(r["cwe"]) for r in bandit_rules if r.get("cwe")}
 
-    all_rules = list(bandit_rules)
+    all_rules = list(bandit_rules) + list(CUSTOM_RULES)
     if use_semgrep:
         # Semgrep only ADDS flaws whose CWE Bandit doesn't already cover —
         # never collapses distinct Bandit checks that share a CWE.
@@ -185,7 +204,7 @@ def build_rules(use_semgrep):
             continue
         seen_ids.add(rid)
         seen_text.add(t_n)
-        out.append({"text": text, "source": rule["source"], "id": rid})
+        out.append({"text": text, "source": rule.get("source", "custom"), "id": rid})
     return out
 
 

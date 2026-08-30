@@ -8,8 +8,7 @@ from llm.ollama_client import (
     generate_proposer_proof,
     adjudicate_with_thinker,
     generate_final_code,
-    review_final_code,
-    CRITIC_MODEL,
+    generate_code_review,
 )
 from db.client import (
     get_relevant_rules,
@@ -23,19 +22,21 @@ from core.claim_classifier import classify_claim
 # Round caps (decisions D17). MAX_THINKER_ROUNDS bounds Thinker adjudications;
 # MAX_TOTAL_ROUNDS is a safety net so the loop ALWAYS terminates (e.g. when a
 # checkable claim keeps failing static analysis without consuming Thinker rounds).
-MAX_THINKER_ROUNDS = int(os.getenv("MAX_THINKER_ROUNDS", "3"))
-MAX_TOTAL_ROUNDS = int(os.getenv("MAX_TOTAL_ROUNDS", "5"))
+MAX_THINKER_ROUNDS = int(os.getenv("MAX_THINKER_ROUNDS", "2"))
+MAX_TOTAL_ROUNDS = int(os.getenv("MAX_TOTAL_ROUNDS", "4"))
 VERBOSE = os.getenv("VERBOSE", "false").strip().lower() in ("1", "true", "yes")
-# D22: review the FINAL CODE artifact (not just the thought) before shipping.
+# Critic improvement fix 3: review the FINAL CODE artifact (not just the plan).
 ENABLE_CODE_REVIEW = os.getenv("ENABLE_CODE_REVIEW", "true").strip().lower() in ("1", "true", "yes")
 
 SEVERITY_RANK = {"CRITICAL": 3, "MODERATE": 2, "STYLISTIC": 1}
 _SEV_RE = re.compile(r"\[?(CRITICAL|MODERATE|STYLISTIC)\]?", re.IGNORECASE)
 
 
-def _v(label, text):
+def _v(label, text, emit=None):
     if VERBOSE:
         print(f"\n[NAGLOOP:{label}]\n{text}\n")
+    if emit:
+        emit(label, text)
 
 
 def _eval_mode():
@@ -62,20 +63,26 @@ def severity_floor(round_num):
     return "MODERATE" if round_num == 1 else "CRITICAL"
 
 
-def run_nagloop(prompt, on_round=None):
-    print(f"[NAGLOOP] Starting loop for prompt: {prompt[:50]}...")
+def run_nagloop(prompt, on_round=None, emit=None):
+    def st(msg):
+        print(msg)
+        if emit:
+            emit("status", msg)
+
+    st(f"[NAGLOOP] Starting loop for prompt: {prompt[:50]}...")
+
     eval_mode = _eval_mode()
 
     # 1. Rule Retrieval
     prompt_embedding = get_embedding(prompt)
     rules = get_relevant_rules(prompt_embedding)
     injected_rule_ids = [r["id"] for r in rules]
-    print(f"[NAGLOOP] Retrieved {len(rules)} relevant rules.")
+    st(f"[NAGLOOP] Retrieved {len(rules)} relevant rules.")
 
     # 2. Proposer generates thought
     thought = generate_proposer_thought(prompt, rules)
-    _v("THOUGHT (Proposer)", thought)
-    print("[NAGLOOP] Proposer drafted initial Thought.")
+    _v("THOUGHT (Proposer)", thought, emit)
+    st("[NAGLOOP] Proposer drafted initial Thought.")
 
     thinker_rounds = 0
     iterations = 0
@@ -86,14 +93,14 @@ def run_nagloop(prompt, on_round=None):
 
     while True:
         iterations += 1
-        print(f"\n--- Iteration {iterations} ---")
+        st(f"\n--- Iteration {iterations} ---")
 
         # 3. Critic reviews (standing checklist + retrieved rules, severity-tagged)
         objection = generate_critic_nag(thought, rules)
-        _v("CRITIC (nag)", objection)
+        _v("CRITIC (nag)", objection, emit)
 
         if "NO_OBJECTIONS" in objection.strip():
-            print("[NAGLOOP] Critic approved the Thought. Converged.")
+            st("[NAGLOOP] Critic approved the Thought. Converged.")
             if on_round:
                 on_round(round_num=iterations, objection=objection, claim_type=None,
                          verdict="APPROVED", severity=None)
@@ -106,7 +113,7 @@ def run_nagloop(prompt, on_round=None):
         next_round = thinker_rounds + 1
         floor = severity_floor(next_round)
         if SEVERITY_RANK[max_sev] < SEVERITY_RANK[floor]:
-            print(f"[NAGLOOP] Objection {max_sev} below round-{next_round} floor ({floor}); "
+            st(f"[NAGLOOP] Objection {max_sev} below round-{next_round} floor ({floor}); "
                   "treated as non-blocking. Converged.")
             if max_sev == "STYLISTIC":
                 notes.append(objection.strip())
@@ -115,29 +122,41 @@ def run_nagloop(prompt, on_round=None):
                          verdict="NON_BLOCKING", severity=max_sev)
             break
 
-        print(f"[NAGLOOP] Objection {max_sev} meets round-{next_round} floor; verifying.")
+        st(f"[NAGLOOP] Objection {max_sev} meets round-{next_round} floor; verifying.")
 
         # 4. Proposer attempts to prove
         proof = generate_proposer_proof(thought, objection)
-        _v("PROOF (Proposer)", proof)
-        print("[NAGLOOP] Proposer generated Proof.")
+        _v("PROOF (Proposer)", proof, emit)
+        st("[NAGLOOP] Proposer generated Proof.")
 
         # 5. Verification — code-driven routing (decisions D4).
         claim_type, claim_code = classify_claim(proof)
 
         if claim_code is not None:
-            print(f"[NAGLOOP] Routing to verification ({claim_type}) for checkable claim...")
+            st(f"[NAGLOOP] Routing to verification ({claim_type}) for checkable claim...")
             passed, msg = verify_checkable_claim(claim_type, claim_code)
             verdict = "PROPOSER_WINS" if passed else "CRITIC_WINS"
         else:
-            thinker_rounds += 1
-            print(f"[NAGLOOP] Thinker round {thinker_rounds}/{MAX_THINKER_ROUNDS} "
-                  "(judgment call, LOW_CONFIDENCE).")
-            adjudication = adjudicate_with_thinker(thought, objection, proof)
-            _v("THINKER (adjudication)", adjudication)
-            verdict = "PROPOSER_WINS" if "PROPOSER_WINS" in adjudication else "CRITIC_WINS"
+            # Short-circuit: if the CRITIC's objection itself contains checkable
+            # code, a deterministic tool can answer — skip the Thinker (one less
+            # model call). Static-analysis pass => objection's example is clean
+            # (PROPOSER_WINS); fail => flaw confirmed (CRITIC_WINS).
+            obj_type, obj_code = classify_claim(objection)
+            if obj_code is not None:
+                st(f"[NAGLOOP] Objection contains checkable code ({obj_type}); "
+                      "verifying directly, Thinker skipped.")
+                passed, msg = verify_checkable_claim(obj_type, obj_code)
+                verdict = "PROPOSER_WINS" if passed else "CRITIC_WINS"
+                claim_type = f"obj-{obj_type}"
+            else:
+                thinker_rounds += 1
+                st(f"[NAGLOOP] Thinker round {thinker_rounds}/{MAX_THINKER_ROUNDS} "
+                      "(judgment call, LOW_CONFIDENCE).")
+                adjudication = adjudicate_with_thinker(thought, objection, proof)
+                _v("THINKER (adjudication)", adjudication, emit)
+                verdict = "PROPOSER_WINS" if "PROPOSER_WINS" in adjudication else "CRITIC_WINS"
 
-        print(f"[NAGLOOP] Verdict: {verdict}")
+        st(f"[NAGLOOP] Verdict: {verdict}")
         pending_logs.append((thought, objection, proof, verdict, claim_type, max_sev))
         if on_round:
             on_round(round_num=iterations, objection=objection, claim_type=claim_type,
@@ -148,7 +167,7 @@ def run_nagloop(prompt, on_round=None):
             if thinker_rounds >= MAX_THINKER_ROUNDS or iterations >= MAX_TOTAL_ROUNDS:
                 resolution_type = "forced_stop"
                 reason = "MAX_THINKER_ROUNDS" if thinker_rounds >= MAX_THINKER_ROUNDS else "MAX_TOTAL_ROUNDS"
-                print(f"[NAGLOOP] Forced stop after {iterations} iteration(s) / "
+                st(f"[NAGLOOP] Forced stop after {iterations} iteration(s) / "
                       f"{thinker_rounds} Thinker round(s) ({reason}). Proceeding to code generation.")
                 break
 
@@ -162,9 +181,9 @@ def run_nagloop(prompt, on_round=None):
             thought = generate_proposer_thought(
                 prompt + f"\n\nUPDATE: Avoid this previous flaw: {objection}", rules
             )
-            _v("THOUGHT (Proposer, revised)", thought)
+            _v("THOUGHT (Proposer, revised)", thought, emit)
         else:
-            print("[NAGLOOP] Proposer won; converged.")
+            st("[NAGLOOP] Proposer won; converged.")
             break
 
     # 5a. training_log: ONLY converged, blocking (CRITICAL/MODERATE) rounds, live only.
@@ -179,33 +198,32 @@ def run_nagloop(prompt, on_round=None):
                 severity=sev,
                 resolution_type="converged",
             )
-        print(f"[NAGLOOP] Wrote {len(pending_logs)} blocking round(s) to training_log.")
+        st(f"[NAGLOOP] Wrote {len(pending_logs)} blocking round(s) to training_log.")
 
     # 4b. Per-request outcome tracker (diagnostics); suppressed in eval mode.
     if not eval_mode:
         insert_loop_run(prompt, resolution_type, iterations, severity_mix)
 
     # 6. Code Generation — reached for BOTH converged and forced_stop.
-    print("\n[NAGLOOP] Generating final code...")
+    st("\n[NAGLOOP] Generating final code...")
     code = generate_final_code(prompt, thought)
-    _v("FINAL_CODE", code)
+    _v("FINAL_CODE", code, emit)
 
-    # 6a. Final-code review (D22): the Critic reviews the SHIPPED artifact, not
-    # just the plan. If it finds CRITICAL issues, do one best-effort fix pass.
+    # 6a. Final-code review (fix 3): the Critic reviews the SHIPPED artifact.
     code_review = None
     code_review_resolution = "code_review_disabled"
     if ENABLE_CODE_REVIEW:
-        review = review_final_code(code, model=CRITIC_MODEL)
-        _v("CODE_REVIEW (Critic)", review)
+        review = generate_code_review(code, rules)
+        _v("CODE_REVIEW", review, emit)
         if "[CRITICAL]" in review:
-            print("[NAGLOOP] Code review found CRITICAL issues; regenerating with feedback.")
+            st("[NAGLOOP] Code review found CRITICAL issues; regenerating with feedback.")
             fixed = generate_final_code(
                 prompt + f"\n\nA code reviewer found these issues in the generated code. Fix them:\n{review}",
                 thought,
             )
-            _v("FINAL_CODE (fixed)", fixed)
-            review2 = review_final_code(fixed, model=CRITIC_MODEL)
-            _v("CODE_REVIEW (after fix)", review2)
+            _v("FINAL_CODE (fixed)", fixed, emit)
+            review2 = generate_code_review(fixed, rules)
+            _v("CODE_REVIEW (after fix)", review2, emit)
             if "[CRITICAL]" in review2:
                 code_review_resolution = "code_review_failed"
             else:
@@ -217,7 +235,7 @@ def run_nagloop(prompt, on_round=None):
             code_review = review
 
     if notes:
-        print(f"[NAGLOOP] Non-blocking notes: {notes}")
+        st(f"[NAGLOOP] Non-blocking notes: {notes}")
 
     return {
         "code": code,

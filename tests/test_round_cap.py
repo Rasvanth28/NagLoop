@@ -14,6 +14,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# Must be set BEFORE importing core.nagloop (it reads these at import time).
+os.environ["MAX_THINKER_ROUNDS"] = "3"
+os.environ["MAX_TOTAL_ROUNDS"] = "5"
+os.environ["ENABLE_CODE_REVIEW"] = "false"
+
 import core.nagloop as nl  # noqa: E402
 
 
@@ -23,6 +28,7 @@ def _patch(mocks):
     nl.generate_proposer_thought = mocks.get("proposer", lambda p, r: "plan")
     nl.generate_proposer_proof = mocks.get("proof", lambda t, o: "PROOF text")
     nl.generate_final_code = mocks.get("final", lambda p, t: "code")
+    nl.generate_code_review = mocks.get("code_review", lambda code, rules: "NO_OBJECTIONS")
     nl.insert_training_log = mocks.get("ins_log", lambda *a, **k: None)
     nl.insert_temp_rule = mocks.get("ins_rule", lambda *a, **k: None)
     nl.insert_loop_run = mocks.get("ins_run", lambda *a, **k: None)
@@ -34,8 +40,6 @@ def _patch(mocks):
 class TestRoundCap(unittest.TestCase):
     def setUp(self):
         os.environ.pop("EVAL_MODE", None)
-        os.environ["MAX_THINKER_ROUNDS"] = "3"
-        os.environ["MAX_TOTAL_ROUNDS"] = "5"
 
     def test_critic_always_critical_terminates_at_3(self):
         _patch({

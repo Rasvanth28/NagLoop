@@ -3,11 +3,37 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 
-from db.client import get_connection
-from llm.ollama_client import client
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from db.client import get_connection  # noqa: E402
+from llm.ollama_client import client  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _find_tool(name):
+    """Locate a CLI tool, preferring the active venv's bin over PATH."""
+    venv_bin = os.path.join(os.path.dirname(sys.executable), name)
+    if os.path.isfile(venv_bin) and os.access(venv_bin, os.X_OK):
+        return venv_bin
+    return shutil.which(name)
+
+
+def _mlx_env():
+    """Env for mlx subprocesses.
+
+    mlx's C++ core dlopens libmpi and ABORTS on non-OpenMPI (anaconda ships
+    MPICH, which makes mlx_lm.lora SIGABRT after training). Pointing
+    MLX_MPI_LIBNAME at a non-existent library makes dlopen fail cleanly and mlx
+    run single-process (no MPI). Override by setting MLX_MPI_LIBNAME yourself
+    if you have real OpenMPI.
+    """
+    env = dict(os.environ)
+    env.setdefault("MLX_MPI_LIBNAME", "/nonexistent/libmpi.dylib" if sys.platform == "darwin" else "/nonexistent/libmpi.so")
+    return env
 
 BATCH_SIZE = int(os.getenv("TIER_2_BATCH_SIZE", "15"))
 MIN_LOGS = int(os.getenv("TIER_2_MIN_LOGS", "5"))
@@ -101,7 +127,7 @@ def format_dataset(logs):
 def run_mlx_training(dataset_path):
     print("[TIER 2] Starting MLX LoRA Training...")
     cmd = [
-        "mlx_lm.lora",
+        _find_tool("mlx_lm.lora"),
         "--model", BASE_MODEL_PATH,
         "--train",
         "--data", DATA_DIR,
@@ -111,7 +137,7 @@ def run_mlx_training(dataset_path):
         "--learning-rate", LEARNING_RATE,
         "--seed", "0",
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, env=_mlx_env())
     print("[TIER 2] Training complete. Adapter saved.")
 
 
@@ -120,12 +146,12 @@ def fuse_model():
     carries the tokenizer/config files `ollama create` requires."""
     print("[TIER 2] Fusing adapter into base model...")
     cmd = [
-        "mlx_lm.fuse",
+        _find_tool("mlx_lm.fuse"),
         "--model", BASE_MODEL_PATH,
         "--adapter-path", ADAPTER_PATH,
         "--save-path", FUSED_MODEL_PATH,
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, env=_mlx_env())
 
     for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "tokenizer.model"):
         src = os.path.join(BASE_MODEL_PATH, name)
@@ -138,10 +164,20 @@ def fuse_model():
 
 def update_ollama_model(version_tag):
     """Register a versioned model in the ISOLATED Ollama store via the python
-    client (host from env) — never the shared ~/.ollama, never a bare CLI."""
+    client (host from env) — never the shared ~/.ollama.
+
+    ollama 0.6.x `create` takes `files` (filename -> server path) instead of a
+    Modelfile string; the fused safetensors dir (weights + config + tokenizer)
+    is uploaded as the model's files."""
     print(f"[TIER 2] Updating isolated Ollama with new model: {version_tag}")
-    modelfile = f"FROM {os.path.abspath(FUSED_MODEL_PATH)}\n"
-    client.create(model=version_tag, modelfile=modelfile)
+    files = {
+        name: os.path.join(FUSED_MODEL_PATH, name)
+        for name in os.listdir(FUSED_MODEL_PATH)
+        if os.path.isfile(os.path.join(FUSED_MODEL_PATH, name))
+    }
+    if not files:
+        raise FileNotFoundError(f"No model files found in {FUSED_MODEL_PATH}")
+    client.create(model=version_tag, files=files)
     print(f"[TIER 2] Model {version_tag} registered in isolated Ollama.")
 
 

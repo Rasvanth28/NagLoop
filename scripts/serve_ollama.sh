@@ -1,40 +1,51 @@
 #!/bin/bash
 set -euo pipefail
 
-# Starts a dedicated NagLoop Ollama server with a project-local model store.
-# This keeps NagLoop's model pulls and Tier-2 `ollama create` writes completely
-# out of the shared ~/.ollama used by other projects (Option A).
+# Starts TWO persistent NagLoop Ollama servers (speed): one for the 7B/8B family
+# (Proposer + Critic, port 11435) and one for the 3B family (Thinker + Embedder,
+# port 11436). Each keeps its own family resident so the loop never evicts or
+# reloads a model mid-run across families.
 #
-# Idempotent: if an isolated server is already answering on the port, this
-# script does nothing. Safe to run repeatedly.
+# Both share the project-local model store (.ollama/) — read-only serving is
+# safe for content-addressed blobs; do pulls/creates from ONE instance.
+#
+# Idempotent: health-checks each port first, never spawns duplicates.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OLLAMA_MODELS_DIR="$ROOT/.ollama"
-OLLAMA_PORT="${OLLAMA_PORT:-11435}"
-HEALTH_URL="http://127.0.0.1:${OLLAMA_PORT}/api/tags"
-LOG_FILE="$ROOT/.ollama-server.log"
+
+BIG_PORT="${OLLAMA_PORT_BIG:-11435}"
+SMALL_PORT="${OLLAMA_PORT_SMALL:-11436}"
+BIG_URL="http://127.0.0.1:${BIG_PORT}/api/tags"
+SMALL_URL="http://127.0.0.1:${SMALL_PORT}/api/tags"
 
 mkdir -p "$OLLAMA_MODELS_DIR"
 
-if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then
-    echo "[serve_ollama] isolated Ollama already running on port $OLLAMA_PORT (store: $OLLAMA_MODELS_DIR). Nothing to do."
-    exit 0
-fi
-
-echo "[serve_ollama] starting isolated Ollama on port $OLLAMA_PORT"
-echo "[serve_ollama] model store: $OLLAMA_MODELS_DIR (shared ~/.ollama untouched)"
-OLLAMA_MODELS="$OLLAMA_MODELS_DIR" \
-OLLAMA_HOST="127.0.0.1:${OLLAMA_PORT}" \
-nohup ollama serve >"$LOG_FILE" 2>&1 &
-
-# Wait up to 30s for readiness.
-for i in $(seq 1 30); do
-    if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then
-        echo "[serve_ollama] ready on port $OLLAMA_PORT."
-        exit 0
+start_one() {
+    local port="$1"
+    local health="$2"
+    local tag="$3"
+    local label="$4"
+    local log="$ROOT/.ollama-${tag}.log"
+    if curl -fsS "$health" >/dev/null 2>&1; then
+        echo "[serve_ollama] ${label} already running on port $port."
+        return 0
     fi
-    sleep 1
-done
+    echo "[serve_ollama] starting ${label} on port $port (store: $OLLAMA_MODELS_DIR)"
+    OLLAMA_MODELS="$OLLAMA_MODELS_DIR" \
+    OLLAMA_HOST="127.0.0.1:${port}" \
+    OLLAMA_MAX_LOADED_MODELS=2 \
+    nohup ollama serve >"$log" 2>&1 &
+    for i in {1..30}; do
+        if curl -fsS "$health" >/dev/null 2>&1; then
+            echo "[serve_ollama] ${label} ready."
+            return 0
+        fi
+        sleep 1
+    done
+    echo "[serve_ollama] ERROR: ${label} did not become ready. See $log" >&2
+    return 1
+}
 
-echo "[serve_ollama] ERROR: isolated Ollama did not become ready. See $LOG_FILE" >&2
-exit 1
+start_one "$BIG_PORT" "$BIG_URL" "big" "big(7b/8b: Proposer+Critic)"
+start_one "$SMALL_PORT" "$SMALL_URL" "small" "small(3b: Thinker+Embedder)"

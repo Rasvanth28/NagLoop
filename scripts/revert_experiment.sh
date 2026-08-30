@@ -39,7 +39,7 @@ print("permanent_rules restored:", cur.fetchone()[0])
 cur.close(); c.close()
 PY
 
-if OLLAMA_HOST=http://127.0.0.1:11435 ollama list 2>/dev/null | grep -q "qwen2.5:3b-nagloop"; then
+if OLLAMA_HOST=http://127.0.0.1:11435 ollama list 2>/dev/null | awk '$1=="qwen2.5:3b-nagloop"'; then
     OLLAMA_HOST=http://127.0.0.1:11435 ollama rm qwen2.5:3b-nagloop >/dev/null 2>&1
     echo "removed qwen2.5:3b-nagloop"
 else
@@ -47,7 +47,7 @@ else
 fi
 
 # also remove the (unused) 7B-coder instance if it was created earlier
-if OLLAMA_HOST=http://127.0.0.1:11435 ollama list 2>/dev/null | grep -q "qwen2.5-coder:7b-nagloop"; then
+if OLLAMA_HOST=http://127.0.0.1:11435 ollama list 2>/dev/null | awk '$1=="qwen2.5-coder:7b-nagloop"'; then
     OLLAMA_HOST=http://127.0.0.1:11435 ollama rm qwen2.5-coder:7b-nagloop >/dev/null 2>&1
     echo "removed qwen2.5-coder:7b-nagloop"
 fi
@@ -55,7 +55,7 @@ fi
 # D22 dedicated reviewer instance (remove only for a FULL revert of the D22 feature;
 # keep it if you still use ENABLE_CODE_REVIEW with CODE_REVIEWER_MODEL=qwen2.5-coder:7b-reviewer)
 if [ "${REMOVE_REVIEWER:-0}" = "1" ]; then
-    if OLLAMA_HOST=http://127.0.0.1:11435 ollama list 2>/dev/null | grep -q "qwen2.5-coder:7b-reviewer"; then
+    if OLLAMA_HOST=http://127.0.0.1:11435 ollama list 2>/dev/null | awk '$1=="qwen2.5-coder:7b-reviewer"'; then
         OLLAMA_HOST=http://127.0.0.1:11435 ollama rm qwen2.5-coder:7b-reviewer >/dev/null 2>&1
         echo "removed qwen2.5-coder:7b-reviewer"
     fi
