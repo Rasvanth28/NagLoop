@@ -46,6 +46,9 @@ adapters/
 .ollama-server.log
 .uvicorn.log
 .battery.log
+.critic-base-download.log
+.ollama-big.log
+.ollama-small.log
 Modelfile*
 learning/*.jsonl
 reports/

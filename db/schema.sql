@@ -50,6 +50,17 @@ CREATE TABLE IF NOT EXISTS loop_runs (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS chat_history (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    prompt TEXT NOT NULL,
+    code MEDIUMTEXT,
+    resolution VARCHAR(16),
+    rounds_used INT,
+    severity_mix JSON,
+    code_review_resolution VARCHAR(32),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS training_batches (
     id INT AUTO_INCREMENT PRIMARY KEY,
     batch_id VARCHAR(32) NOT NULL UNIQUE,

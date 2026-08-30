@@ -119,7 +119,7 @@ def get_relevant_rules(prompt_embedding, top_k=None):
     and returns the top_k most relevant rules.
     """
     if top_k is None:
-        top_k = int(os.getenv("RULE_TOP_K", "5"))
+        top_k = int(os.getenv("RULE_TOP_K", "8"))
 
     conn = get_connection()
     cursor = conn.cursor(dictionary=True)
@@ -217,6 +217,50 @@ def insert_loop_run(prompt, resolution_type, rounds_used, severity_mix):
         conn.close()
 
     _call_with_retry(_insert)
+
+
+# --- Chat history (GUI left panel + Tier-2 auto-trigger counter) ---
+
+def insert_chat(prompt, code, resolution, rounds_used, severity_mix, code_review_resolution=None):
+    def _insert():
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO chat_history (prompt, code, resolution, rounds_used, severity_mix, code_review_resolution)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            (prompt, code, resolution, rounds_used, json.dumps(severity_mix or {}), code_review_resolution),
+        )
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+    _call_with_retry(_insert)
+
+
+def fetch_chats(limit=30):
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+    cursor.execute(
+        "SELECT id, prompt, code, resolution, rounds_used, severity_mix, code_review_resolution, created_at "
+        "FROM chat_history ORDER BY id DESC LIMIT %s",
+        (limit,),
+    )
+    rows = cursor.fetchall()
+    cursor.close()
+    conn.close()
+    return rows
+
+
+def count_chats():
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT COUNT(*) FROM chat_history")
+    n = cursor.fetchone()[0]
+    cursor.close()
+    conn.close()
+    return n
 
 
 def insert_temp_rule(rule_text, embedding, ttl_days=None):
