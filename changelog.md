@@ -160,6 +160,42 @@ Prevents NagLoop from contaminating the machine's shared Ollama installation use
 - [x] **Env:** `CODE_REVIEWER_MODEL=qwen2.5-coder:7b-reviewer`, `ENABLE_CODE_REVIEW=true` in `.env` + `.env.example`.
 - [x] **Reverts available:** experiment = `scripts/revert_experiment.sh`; D22 feature = `ENABLE_CODE_REVIEW=false` or `git checkout llm/ollama_client.py core/nagloop.py` + `ollama rm qwen2.5-coder:7b-reviewer`; any model tag = `ollama rm` on the isolated instance.
 
+## [Implemented] Critic improvement (D23) — 8B model, concrete checklist, final-code review
+
+- [x] `CRITIC_MODEL=llama3:8b-instruct-q4_K_M` (bigger, different-family reviewer; zero download — already in the isolated store).
+- [x] Concrete dangerous-pattern checklist (`_CONCRETE_CHECKLIST`) replaces the abstract standing checklist in the Critic prompt (and is reused by the code review).
+- [x] Final-code review re-added: `generate_code_review(code, rules)` + `ENABLE_CODE_REVIEW=true` in `run_nagloop` (CRITICAL → one fix pass → re-review; `code_review_resolution` in the result).
+- [x] `RULE_TOP_K` 5→8; 6 custom seed rules (`C001`–`C006`); `permanent_rules` now 81.
+- [x] Verified: compile OK, `verify_proposer_isolation.py` PASS, `/health` ok, API restarted. Reverts documented in decisions D23.
+
+## [Implemented] Chat GUI (SSE streaming) + two-instance serving + speed tweaks
+
+- [x] **Two persistent Ollama instances** (`scripts/serve_ollama.sh`): big (11435, Proposer+Critic) and small (11436, Thinker+Embedder), shared store, `OLLAMA_MAX_LOADED_MODELS=2`, `keep_alive=10m` — models stay resident per family, no mid-loop eviction. Role→host routing in `ollama_client.py`; `/health` checks both.
+- [x] **Speed:** `OLLAMA_NUM_CTX` 8192→4096 with rule-line truncation (~140 chars); caps tightened `MAX_THINKER_ROUNDS` 3→2, `MAX_TOTAL_ROUNDS` 5→4.
+- [x] **Thinker short-circuit:** if the Critic's objection contains parseable code, it is verified deterministically (static analysis) and the Thinker is skipped.
+- [x] **Chat GUI** (`api/static/index.html`, served at `/`): ChatGPT-style; dark-rose night mode / light corn-silk; welcome "Gotcha Vibe Them All" fades on first submit; typing indicator + live SSE status (`POST /chat` → `GET /chat/{id}/stream`); final code + resolution/severity meta rendered. `run_nagloop` gained an `emit` callback for event streaming.
+- [x] Tests fixed (mock `generate_code_review`, env set pre-import) — 8/8 pass, instant.
+
+## [Implemented] Chat history + left panel + auto Tier-2 LoRA every 5 chats
+
+- [x] `chat_history` table (schema + migrate) + `insert_chat`/`fetch_chats`/`count_chats` in `db/client.py`.
+- [x] `POST /chat` persists every completed chat; `GET /chats` serves history.
+- [x] **Auto Tier-2 trigger:** after every `TIER_2_AUTO_EVERY` (default 5) chats, a background thread runs `run_tier2_pipeline()`; non-blocking lock prevents overlap; failed batches stay pending (resumable); `0` disables.
+- [x] GUI left-hand **History panel** (sidebar): lists past chats (prompt snippet + time), click to reload a conversation, "New chat" resets; theme toggle is text-only.
+- [x] **No emojis** anywhere in the GUI (verified 0 emoji chars in the served page).
+- [x] `scripts/download_critic_base.sh` — resumable HF base download for MLX training (running in background).
+
+## [Implemented] Tier-2 pipeline enablement + download saga
+
+- [x] `learning/tier2_trainer.py` fixes so it actually runs:
+  - Repo root on `sys.path` (direct CLI execution), venv-aware `_find_tool` for `mlx_lm.lora`/`mlx_lm.fuse`.
+  - **MLX + anaconda MPICH SIGABRT workaround:** mlx's C++ core dlopens `libmpi` and aborts on non-OpenMPI; `_mlx_env()` now points `MLX_MPI_LIBNAME` at a non-existent lib so mlx runs single-process cleanly.
+  - `update_ollama_model` rewritten for ollama 0.6.2's `create` API (`files`), then switched to the **CLI `ollama create` with explicit `OLLAMA_HOST`** after the python `files` API returned 400 ("unknown type").
+- [x] **Smoke-verified:** batch machinery (pending/retry windows), `mlx_lm.lora` training (loss ~6.7, 0.22% trainable, adapter saved), `mlx_lm.fuse` (merged safetensors dir). Blocker reached: `ollama create` GGUF conversion needed ~3 GB more than the disk had.
+- [x] **Disk saga:** pip cache (5 GB) + Google cache (6.2 GB) cleared for headroom. First HF base-model download turned out **hollow** (0 allocated blocks — writes silently failed at 100% disk); shards re-downloading (resumable, ~0.7 MB/s).
+- [x] `scripts/download_critic_base.sh` fixes: `huggingface-cli download` → `hf download` (hub 1.x rename); completion check now gates on the weight shards being present (not just `config.json`), preventing the hollow-download trap.
+- [x] GUI: rotating welcome phrases (e.g. "Gotta Vibe Them All", "Ride the Vibe") change on each new chat; theme toggle labeled with emojis (sun/moon); step labels remain emoji-free.
+
 ## How to resume / finish setup
 
 Setup is now **mostly complete on this machine**:
