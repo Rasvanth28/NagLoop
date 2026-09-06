@@ -1,70 +1,67 @@
 # NagLoop
 
-NagLoop is a multi-agent AI coding system that enforces adversarial verification before generating code. It uses a "Proposer -> Critic -> Thinker" loop to ensure code plans are sound, secure, and adhere to injected rules before the code is actually written.
+![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)
+![Ollama](https://img.shields.io/badge/Ollama-isolated-orange.svg)
+![MLX](https://img.shields.io/badge/MLX-Apple%20Silicon-lightgrey.svg)
+![License](https://img.shields.io/badge/License-MIT-blue.svg)
 
-## Architecture
+## Abstract
+NagLoop is a localized, multi-agent AI framework designed to preemptively verify and validate reasoning before generating source code. By enforcing a rigorous "Proposer-Critic-Thinker" adversarial loop combined with real-time LoRA-based dynamic adaptations, it significantly reduces the incidence of logically flawed or insecure code artifacts typical in ungoverned large language models.
 
-- **Proposer (`qwen2.5-coder:7b`)**: Drafts a logical plan/thought.
-- **Critic (`qwen2.5:3b`)**: Nags and finds flaws in the thought based on injected rules.
-- **Thinker (`llama3:8b-instruct`)**: Adjudicates arguments between the Proposer and Critic.
-- **Embedder (`nomic-embed-text`)**: Converts prompts and rules into vectors for semantic retrieval.
+## Architecture & Pipeline
+The core methodology relies on an adversarial separation of concerns to avoid self-grading bias during generation:
+1. **Proposer Phase:** The primary language model (`qwen2.5-coder:7b`) constructs a logical "Thought" or execution plan, explicitly deferring code generation.
+2. **Critic Phase:** A smaller, specialized critique model (`qwen2.5:3b`) evaluates the proposal against dynamically injected constraints and static rules, surfacing potential flaws or security vulnerabilities.
+3. **Thinker Adjudication:** Contentions are routed to a verification module (`llama3:8b-instruct`), which evaluates verifiable claims through isolated sandboxed execution or deterministic static analysis, whilst arbitrating subjective arguments computationally.
+4. **Iterative Learning & LoRA Retraining:** Successful adjudications trigger a two-tiered learning mechanism. Tier 1 applies immediate in-context corrections via a database-backed rule injector. Tier 2 performs an asynchronous batch retraining of the critic model using Apple's MLX-LM for hardware-accelerated LoRA weight fusion.
+5. **Code Emission:** Strict code generation occurs only upon complete resolution of the adversarial loop, ensuring robust and validated output.
 
-## Ollama isolation (Option A)
+## Tech Stack
+- **Inference Engine:** Dedicated, isolated local instance of Ollama serving models (Qwen2.5-Coder, Qwen2.5, Llama3).
+- **Application Layer:** FastAPI and Uvicorn for asynchronous API serving and orchestration.
+- **Model Training (LoRA):** MLX-LM optimized for Apple Silicon (M3 architecture), bypassing CUDA dependencies.
+- **Persistence Layer:** MySQL handling multi-tiered rule sets and training telemetry, integrated with semantic search via `nomic-embed-text`.
+- **Security & Sandboxing:** Native macOS `sandbox-exec` profiles combined with subprocess `rlimit` resource capping for verifiable executions.
 
-NagLoop runs on its **own Ollama server** with a **project-local model store** so it never contaminates the shared `~/.ollama` used by your other projects. Port `11435`, store in `.ollama/`.
+## Getting Started
 
-- Start it: `./scripts/serve_ollama.sh` (idempotent — safe to run anytime)
-- Models: `./scripts/import_models.sh` imports them **from your existing shared store locally** (hard-links blobs, ≈0 disk, shared store is only read, no re-download). `./scripts/setup_models.sh` does the import automatically and falls back to `ollama pull` only for models not present locally.
-- `ollama pull`/`ollama create` (Tier 2) always target the isolated instance via `OLLAMA_HOST`.
+### Prerequisites
+- macOS Apple Silicon (M1/M2/M3)
+- Python 3.10+
+- MySQL Server
+- Ollama (installed locally)
 
-## Setup
+### Installation & Execution
+1. **Clone the repository:**
+   ```bash
+   git clone https://github.com/Rasvanth28/NagLoop.git
+   cd NagLoop
+   ```
 
-1. Install dependencies:
+2. **Environment Setup:**
    ```bash
    python3 -m venv venv && source venv/bin/activate
    pip install -r requirements.txt
+   cp .env.example .env
+   # Update .env with your MySQL credentials
    ```
-2. Set up the database:
-   Copy `.env.example` to `.env` and fill in your MySQL credentials, then:
+
+3. **Initialize Database & Models:**
    ```bash
    python3 -c "from db.client import init_db; init_db()"
-   ```
-3. Prepare models (into the isolated store):
-   ```bash
    ./scripts/setup_models.sh
    ```
-   This imports the 4 inference models locally from `~/.ollama` (no download), falling back to `ollama pull` if any are missing locally. The HF-format base model for Tier 2 MLX training (~5.9 GB) is the only download, and only needed if you train.
+   *Note: This script safely imports models into an isolated, project-local `.ollama` store on port `11435` to avoid contaminating global model states.*
 
-## Run
+4. **Run the API:**
+   ```bash
+   uvicorn api.main:app --reload
+   ```
 
-```bash
-uvicorn api.main:app --reload
-```
-
-Visit `http://127.0.0.1:8000/docs` to test the API endpoints. Submit a prompt to `POST /prompt` to watch the Proposer and Critic fight it out! `GET /health` reports the isolated Ollama + MySQL status.
-
-## Evaluate
-
-```bash
-python3 -m eval.run_eval --mode both --set security --out reports/security.md
-python3 -m eval.run_eval --critic-ab qwen2.5:3b nagloop-critic:v<ts>  # critic A/B
-python3 -m eval.run_eval --label                                     # add ground truth
-```
-
-Eval runs never pollute the rule store (`EVAL_MODE` skips temp-rule writes) and eval rows (`source='eval'`) are excluded from Tier 2 training.
-
-## Adversarial asymmetry (D20)
-
-Retrieved rules are injected into the **Critic** only — the Proposer drafts from the raw prompt + its pretrained judgment (set `PROPOSER_RULE_ACCESS=true` in `.env` to A/B the old shared-rules behavior). Verify isolation: `python scripts/verify_proposer_isolation.py` (expect PASS).
-
-The loop also reviews the **final code**, not just the plan (D22): after generation, the Critic reviews the artifact (`ENABLE_CODE_REVIEW`, default on); CRITICAL findings trigger one fix pass and the response reports `code_review_resolution`. `CODE_REVIEWER_MODEL` can point at a dedicated reviewer instance.
-
-To run a prompt from the terminal with the full chain-of-thought streamed (thought / critic objection / proof / thinker / final code + JSON result), immune to shell quoting:
-
-```bash
-printf 'your prompt here' | ./scripts/chat.sh
-```
-
-## Status
-
-Verified live on the reference Mac (Aug 2026): isolated Ollama serves all 4 models; `GET /health` → all-ok; `POST /prompt` runs the full Proposer→Critic→Thinker loop and returns real code; Tier-1 learning injects temp rules across prompts; the eval harness produces reports and writes `eval_runs`/`eval_log`. See `changelog.md` for the full remediation history and `decisions.md` for design decisions.
+5. **Test the Loop:**
+   ```bash
+   # Stream a prompt directly to trigger the Proposer -> Critic -> Thinker loop
+   printf 'Write a secure user authentication system' | ./scripts/chat.sh
+   ```
+   Alternatively, access the interactive documentation at `http://127.0.0.1:8000/docs`.
